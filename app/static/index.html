@@ -67,8 +67,9 @@
       <button onclick="beginWrite()">① 写音频块（暂停，不写索引）</button>
       <button class="ghost" onclick="finishWrite()">② 补写定位索引</button>
     </div>
-    <p class="muted">当前待补索引（pending）：</p>
+    <p class="muted">当前待补索引（pending，可逐条补写；也可以先从此列表补后面的录音，制造反序）：</p>
     <div id="pending"><pre>-</pre></div>
+    <p class="muted">反序演示：先写 A 的音频、再写 B 的音频，然后先补 B、后补 A；快照包内索引与清单仍同批且每条可定位。</p>
   </section>
 
   <section class="card">
@@ -107,6 +108,8 @@ async function api(path, opts={}) {
   return data;
 }
 const fmt = (n) => n.toLocaleString();
+const esc = (s) => String(s).replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 function pct(c,t){ return t ? Math.round(c*100/t) : 100; }
 function bar(c,t){ return `<div class="bar"><i style="width:${pct(c,t)}%"></i></div>
   <span class="muted">${fmt(c)} / ${fmt(t)} 字节 (${pct(c,t)}%)</span>`; }
@@ -120,12 +123,12 @@ async function beginWrite() {
     refresh();
   } catch(e) { toast("失败: " + e.message); }
 }
-async function finishWrite() {
+async function finishWrite(explicitId) {
   try {
-    const rec_id = $("recId").value.trim();
+    const rec_id = explicitId || $("recId").value.trim();
     if (!rec_id) throw new Error("请先填写或生成 rec_id");
     const d = await api("/api/recordings/finish", {method:"POST", body:JSON.stringify({rec_id})});
-    toast(`索引已补写，当前共 ${d.index_count} 条记录`);
+    toast(`索引已补写：${rec_id}，当前共 ${d.index_count} 条记录`);
     refresh();
   } catch(e) { toast("失败: " + e.message); }
 }
@@ -151,7 +154,14 @@ index.vol : ${fmt(v.index_size)} 字节 = ${v.index_count} 条 × ${v.index_reco
 音频尾部未建索引: ${fmt(rp.audio_total_bytes - rp.audio_cut_bytes)} 字节（只进后续快照）</pre>`;
 
   $("pending").innerHTML = s.pending.length
-    ? "<pre>" + s.pending.join("\n") + "</pre>" : "<pre>-</pre>";
+    ? s.pending.map(rid =>
+        `<div class="row"><code>${esc(rid)}</code>
+         <button class="ghost" data-finish="${esc(rid)}">补写索引</button></div>`
+      ).join("")
+    : "<pre>-</pre>";
+  document.querySelectorAll("[data-finish]").forEach(b => {
+    b.onclick = () => finishWrite(b.dataset.finish);
+  });
 
   const c = s.current;
   $("current").innerHTML = c
@@ -168,9 +178,11 @@ index.vol : ${fmt(v.index_size)} 字节 = ${v.index_count} 条 × ${v.index_reco
     const rpTxt = j.recovery_point
       ? `索引 ${j.recovery_point.index_records} 条 / 音频 ${fmt(j.recovery_point.audio_cut_bytes)}B`
       : '-';
+    const waited = j.waited_for.length
+      ? `<br><span class="muted">等待补齐索引: ${j.waited_for.join(", ")}</span>` : "";
     return `<tr>
       <td>${j.id}${j.fail_second_volume?'<br><span class="muted">注入第二卷失败</span>':''}
-          ${j.waited_for.length?`<br><span class="muted">等待: ${j.waited_for.join(", ")}</span>`:""}</td>
+          ${waited}</td>
       <td><span class="pill s-${j.status}">${j.status}</span><br>
           <span class="muted">${j.message || ""}</span>${j.error?`<br><span style="color:var(--err)">${j.error}</span>`:""}</td>
       <td>${bar(j.audio_copied,j.audio_total)}</td>

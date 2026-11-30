@@ -1,13 +1,19 @@
 """快照管理：把两个分卷按共同恢复点复制成可下载快照包。
 
 复制流程（后台线程，可暂停/恢复）：
-  1. 记下快照开始时所有“已开写但索引未完成”的录音 token，等待它们写完两卷
-  2. 计算共同恢复点（index 记录数 / audio 截断字节）
-  3. 固定 64KB 缓冲分块流式复制 audio.vol、index.vol 的恢复点区间
-     —— 内存占用与卷大小无关；每块之间检查暂停事件
-  4. 可注入第二卷（index.vol）复制失败：失败时保留暂存目录供排查，
-     绝不触碰已发布的下载包
-  5. 两卷都复制成功后写 manifest、流式打 tar.gz，再以原子 symlink 替换发布点
+  1. 创建请求受理瞬间抓取写入边界：当时已补索引的记录 + 当时已写音频但
+     未补索引的录音 token（rec_id + audio_offset）。边界一经抓取即冻结。
+  2. 只等这批 pending 录音补齐索引；等待期间/之后新写的录音不阻塞本快照。
+  3. 冻结入包计划：入包索引 = 受理前的记录 + 受理时 pending、现已落盘的
+     记录；音频截断点 = 这批索引覆盖到的最大 offset+length（不能取最后一条
+     索引的结尾，因为补索引顺序可能与音频写入顺序相反）。
+  4. 固定 64KB 缓冲分块流式复制 audio.vol；index.vol 按冻结计划逐条写出
+     （等待期间可能有别的录音在中间补索引，不能做前缀复制）。
+     内存占用与卷大小无关；每块之间检查暂停事件。
+  5. 可注入第二卷（index.vol）复制失败：失败时保留暂存目录供排查，
+     绝不触碰已发布的下载包。
+  6. 两卷都复制成功后写 manifest（与 index.vol 同源）、流式打 tar.gz，
+     再以原子 symlink 替换发布点。
 
 目录布局：
   data/snapshots/<id>/staging/   暂存（成功或失败都保留，失败可排查）
@@ -37,11 +43,20 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+def _env_float(name: str, default: float) -> float:
+    try:
+        return max(0.0, float(os.environ.get(name, default)))
+    except (TypeError, ValueError):
+        return default
+
+
 # 固定分块，复制内存不随卷大小增长；可通过环境变量调小并加每块延迟，
 # 便于在测试中稳定制造“复制中途”窗口
 COPY_CHUNK = _env_int("COPY_CHUNK_BYTES", 64 * 1024)
-COPY_CHUNK_DELAY = max(0.0, float(os.environ.get("COPY_CHUNK_DELAY_S", "0")))
+COPY_CHUNK_DELAY = _env_float("COPY_CHUNK_DELAY_S", 0.0)
 SNAPSHOT_TIMEOUT = 60.0
+# 等待 pending 录音补索引的上限；超时作业失败，不产出残缺包
+WAIT_PENDING_TIMEOUT = _env_float("SNAPSHOT_WAIT_TIMEOUT_S", SNAPSHOT_TIMEOUT)
 
 
 class SnapshotJob:
@@ -64,6 +79,9 @@ class SnapshotJob:
         self.error: Optional[str] = None
         self.path: Optional[str] = None
         self.waited_for: list[str] = []
+        # 受理边界与冻结计划：创建请求受理时即抓边界，等待结束后定计划
+        self.boundary = None
+        self.plan = None
 
     def to_dict(self) -> dict:
         return {
@@ -177,7 +195,12 @@ class SnapshotManager:
     # ---------- 创建快照 ----------
 
     def create_snapshot(self, fail_second_volume: bool = False) -> SnapshotJob:
+        # 受理边界必须在 create_snapshot 内、提交后台线程之前抓取：
+        # 以“创建请求受理时已写入音频的录音”为准，不能等后台线程抢到锁时才算。
+        boundary = self.storage.snapshot_boundary()
         job = SnapshotJob(uuid.uuid4().hex[:12], fail_second_volume)
+        job.boundary = boundary
+        job.waited_for = sorted({rid for rid, _ in boundary.pending_tokens})
         with self._jobs_lock:
             self._jobs[job.id] = job
         t = threading.Thread(
@@ -197,29 +220,33 @@ class SnapshotManager:
             job.finished_at = time.time()
 
     def _run_locked(self, job: SnapshotJob) -> None:
-        # 1. 抓住快照开始时已经开写（音频已写、索引未完成）的录音
-        with self.storage.lock:
-            token_ids = set(self.storage.pending_ids())
-        job.waited_for = sorted(token_ids)
-
-        stuck = self.storage.wait_pending(token_ids, timeout=SNAPSHOT_TIMEOUT)
+        # 1. 等受理时已开写的录音补齐索引，再冻结入包计划
+        plan, stuck = self.storage.plan_after_wait(
+            job.boundary, wait_timeout=WAIT_PENDING_TIMEOUT
+        )
         if stuck:
             raise RuntimeError(f"等待录音补齐两卷超时: {stuck}")
-
-        # 2. 共同恢复点
-        with self.storage.lock:
-            rp = self.storage.recovery_point()
-        job.recovery_point = rp
-        job.audio_total = rp["audio_cut_bytes"]
-        job.index_total = rp["index_cut_bytes"]
+        job.plan = plan
+        job.recovery_point = {
+            "index_records": plan.index_records,
+            "index_cut_bytes": plan.index_cut_bytes,
+            "audio_cut_bytes": plan.audio_cut_bytes,
+            "audio_total_bytes": plan.audio_total_bytes,
+            "pending": [],
+            "waited_for": plan.waited_for,
+        }
+        job.waited_for = plan.waited_for
+        job.audio_total = plan.audio_cut_bytes
+        job.index_total = plan.index_cut_bytes
 
         job_dir = os.path.join(self.snapshots_dir, job.id)
         staging = os.path.join(job_dir, "staging")
         os.makedirs(staging, exist_ok=True)
         dst_audio = os.path.join(staging, "audio.vol")
         dst_index = os.path.join(staging, "index.vol")
+        # 复制区间在计划冻结时已固定；之后新写入只进后续快照
 
-        # 3. 第一卷：固定缓冲流式复制恢复点区间
+        # 2. 第一卷：固定缓冲流式复制恢复点区间
         if job.paused_event.is_set():
             job.status = "copying"
             job.message = "复制第 1/2 卷 audio.vol"
@@ -227,23 +254,28 @@ class SnapshotManager:
             job,
             self.storage.audio_path,
             dst_audio,
-            rp["audio_cut_bytes"],
+            plan.audio_cut_bytes,
             counter="audio",
         )
 
-        # 4. 第二卷：可注入失败，失败时不碰发布点
+        # 3. 第二卷：按冻结计划逐条写索引记录。
+        #    index.vol 的追加顺序 = 补索引顺序，等待期间可能有新录音在中间
+        #    补了索引，因此不能按“前 N 字节”前缀复制；必须只写出计划内的
+        #    那批记录，保证包内索引与 manifest 记录同源、且每条都能定位。
         if job.paused_event.is_set():
             job.status = "copying"
             job.message = "复制第 2/2 卷 index.vol"
         if job.fail_second_volume:
             # 先复制一部分，模拟复制到中途失败（上一份快照仍可下载）
+            partial = plan.records[:-1] if plan.records else []
+            partial_bytes = len(partial) * INDEX_RECORD_SIZE
             self._stream_copy(
                 job,
-                self.storage.index_path,
+                partial,
                 dst_index,
-                max(0, rp["index_cut_bytes"] - INDEX_RECORD_SIZE),
+                plan.index_cut_bytes,
                 counter="index",
-                fail_after_bytes=max(0, rp["index_cut_bytes"] - INDEX_RECORD_SIZE),
+                fail_after_bytes=partial_bytes,
             )
             raise RuntimeError(
                 "模拟第二卷 index.vol 复制失败（注入故障），已保留暂存目录，"
@@ -251,21 +283,21 @@ class SnapshotManager:
             )
         job.index_copied = self._stream_copy(
             job,
-            self.storage.index_path,
+            plan.records,
             dst_index,
-            rp["index_cut_bytes"],
+            plan.index_cut_bytes,
             counter="index",
         )
 
-        # 5. manifest + 流式 tar.gz（逐块读、逐块写，内存恒定）
+        # 4. manifest + 流式 tar.gz（逐块读、逐块写，内存恒定）
         if job.paused_event.is_set():
             job.status = "packaging"
             job.message = "写入清单并打包"
-        manifest = self._write_manifest(job, staging, dst_audio, dst_index, rp)
+        manifest = self._write_manifest(job, staging, dst_audio, dst_index, plan)
         tar_path = os.path.join(job_dir, "snapshot.tar.gz")
         self._build_tar(staging, tar_path, manifest)
 
-        # 6. 两卷都完成后才原子替换下载包发布点
+        # 5. 两卷都完成后才原子替换下载包发布点
         tmp_link = os.path.join(self.snapshots_dir, f".current.{job.id}.tmp")
         if os.path.lexists(tmp_link):
             os.unlink(tmp_link)
@@ -282,36 +314,41 @@ class SnapshotManager:
     def _stream_copy(
         self,
         job: SnapshotJob,
-        src: str,
+        src,
         dst: str,
         limit: int,
         counter: str,
         fail_after_bytes: Optional[int] = None,
     ) -> int:
-        """分块复制 src 的前 limit 字节到 dst。
+        """分块复制到 dst，满 limit 字节为止；src 可以是文件路径或记录列表。
 
-        - 固定 COPY_CHUNK 缓冲，峰值内存与卷大小无关
+        - 文件路径：按 COPY_CHUNK 顺序读前 limit 字节（audio.vol）。
+        - 记录列表：按固定记录大小逐条 pack 写出（index.vol 的冻结计划），
+          每块仍为固定大小缓冲，内存与卷大小无关。
         - 每块之间等待暂停事件；暂停期间调用方写入的新录音照常落盘，
-          但因为 limit 在复制前已固定，新数据只进后续快照
-        - fail_after_bytes 不为 None 时，复制到该字节数后抛错模拟失败
+          但 limit 与源列表在复制前已固定，新数据只进后续快照。
+        - fail_after_bytes 不为 None 时，复制到该字节数后抛错模拟失败。
         """
+        if isinstance(src, str):
+            chunks = _file_chunks(src, limit)
+        else:
+            chunks = _record_chunks(src)
         copied = 0
-        with open(src, "rb") as fin, open(dst, "wb") as fout:
-            while copied < limit:
-                if not job.paused_event.is_set():
-                    if job.status != "paused":
-                        job.status = "paused"
-                    job.message = f"暂停中：已复制 {copied}/{limit} 字节"
-                # 暂停时阻塞在这里，等待期间不持有大块缓冲
-                job.paused_event.wait()
-                with job.gate_lock:
-                    # 与 pause() 互斥：事件被清则本轮不落任何字节
+        with open(dst, "wb") as fout:
+            for chunk in chunks:
+                while True:
                     if not job.paused_event.is_set():
-                        continue
-                    chunk = fin.read(min(COPY_CHUNK, limit - copied))
-                    if not chunk:
+                        if job.status != "paused":
+                            job.status = "paused"
+                        job.message = f"暂停中：已复制 {copied}/{limit} 字节"
+                    # 暂停时阻塞在这里，等待期间不持有大块缓冲
+                    job.paused_event.wait()
+                    with job.gate_lock:
+                        # 与 pause() 互斥：事件被清则本轮不落任何字节
+                        if not job.paused_event.is_set():
+                            continue
                         break
-                    fout.write(chunk)
+                fout.write(chunk)
                 copied += len(chunk)
                 if counter == "audio":
                     job.audio_copied = copied
@@ -320,10 +357,7 @@ class SnapshotManager:
                 if COPY_CHUNK_DELAY:
                     # 测试用减速：放大“复制中途”窗口，不改变缓冲大小
                     time.sleep(COPY_CHUNK_DELAY)
-                if (
-                    fail_after_bytes is not None
-                    and copied >= fail_after_bytes
-                ):
+                if fail_after_bytes is not None and copied >= fail_after_bytes:
                     raise RuntimeError(
                         f"模拟第二卷复制失败：在 {copied} 字节处中断"
                     )
@@ -335,9 +369,17 @@ class SnapshotManager:
         staging: str,
         dst_audio: str,
         dst_index: str,
-        rp: dict,
+        plan,
     ) -> dict:
-        records = self.storage.read_records()[: rp["index_records"]]
+        # 清单索引与包内 index.vol 严格同源：都来自冻结计划里的同一批记录，
+        # 每条记录的 offset/length 都指向同包 audio.vol 的字节区间。
+        records = plan.records
+        recovery_point = {
+            "index_records": plan.index_records,
+            "index_cut_bytes": plan.index_cut_bytes,
+            "audio_cut_bytes": plan.audio_cut_bytes,
+            "audio_total_bytes": plan.audio_total_bytes,
+        }
         manifest = {
             "snapshot_id": job.id,
             "created_at": time.time(),
@@ -347,7 +389,8 @@ class SnapshotManager:
                 "index_record_size": INDEX_RECORD_SIZE,
                 "index_struct": "<4s16sQQdI16x",
             },
-            "recovery_point": rp,
+            "recovery_point": recovery_point,
+            "waited_for": plan.waited_for,
             "volumes": {
                 "audio.vol": {
                     "size": os.path.getsize(dst_audio),
@@ -387,3 +430,21 @@ def _sha256_file(path: str) -> str:
         for chunk in iter(lambda: f.read(COPY_CHUNK), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _file_chunks(path: str, limit: int):
+    """按固定 COPY_CHUNK 读取文件前 limit 字节，逐块产出。"""
+    with open(path, "rb") as f:
+        remaining = limit
+        while remaining > 0:
+            chunk = f.read(min(COPY_CHUNK, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            yield chunk
+
+
+def _record_chunks(records):
+    """把冻结的索引记录逐条 pack 产出（每条固定 64 字节）。"""
+    for rec in records:
+        yield rec.pack()

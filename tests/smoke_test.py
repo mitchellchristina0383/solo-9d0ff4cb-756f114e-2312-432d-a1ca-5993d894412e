@@ -6,7 +6,10 @@
   2. 交错写入：快照等待期间继续写新录音，新录音只进后续快照
   3. 暂停/恢复复制，暂停期间新录音照常完成
   4. 模拟第二卷复制失败：失败作业不替换下载包，上一份完整快照仍可下载
-  5. 下载包内 index.vol 的每条索引都能定位同包 audio.vol 的对应字节（CRC 校验）
+  5. 反序补索引：A 先写音频、B 后写，却先补 B 再补 A；包内索引与清单同批，
+     每条索引都能定位同包音频（CRC 校验），音频截断点覆盖先补索引的录音
+  6. 快照等待 F 补索引期间新录音 G 先写完：G 只进后续快照
+  7. 两个快照排队时新录音先写完：受理边界决定归属，I 只进后续快照
 
 用法：python3 -I tests/smoke_test.py [base_url]
 """
@@ -122,11 +125,13 @@ def verify_bundle(tar_bytes: bytes, expect_records: int, tag: str) -> dict:
             all_ok = False
     check(all_ok, f"[{tag}] 每条索引都能在同包音频定位且 CRC32 匹配")
 
-    # 恢复点音频截断点 = 最后一条索引结尾，尾部未建索引数据不得入包
+    # 恢复点音频截断点 = 本批索引覆盖到的最大结尾。索引可能反序补写
+    # （先补后写音频的 B、再补先写音频的 A），因此不能用“最后一条索引结尾”；
+    # 但必须覆盖全部入包索引，且不得带入未建索引的音频尾巴。
     if records:
-        cut = records[-1]["offset"] + records[-1]["length"]
+        cut = max(r["offset"] + r["length"] for r in records)
         check(cut == len(audio),
-              f"[{tag}] 音频恰截到最后索引位置（无未建索引尾巴）",
+              f"[{tag}] 音频截断点覆盖全部索引且无未建索引尾巴",
               f"cut={cut} size={len(audio)}")
         # 抽第一条录音验证是合法 WAV
         first = records[0]
@@ -138,6 +143,26 @@ def verify_bundle(tar_bytes: bytes, expect_records: int, tag: str) -> dict:
         except wave.Error as exc:
             check(False, f"[{tag}] WAV 可解析", str(exc))
     return {"records": records, "manifest": manifest}
+
+
+def read_job_bundle(job: dict) -> bytes | None:
+    """读取某个作业产出的下载包：优先用作业 path（本机测试），
+    若该作业正是当前发布点则回退到 /download。"""
+    path = job.get("path")
+    if path and os.path.isfile(path):
+        with open(path, "rb") as f:
+            return f.read()
+    cur = state().get("current")
+    if cur and cur.get("job_id") == job.get("id"):
+        with urllib.request.urlopen(BASE + "/download", timeout=15) as r:
+            return r.read()
+    return None
+
+
+def verify_job_bundle(job: dict, expect_records: int, tag: str) -> dict:
+    tar_bytes = read_job_bundle(job)
+    check(tar_bytes is not None, f"[{tag}] 能取到该作业的下载包")
+    return verify_bundle(tar_bytes or b"", expect_records, tag)
 
 
 def main() -> int:
@@ -271,6 +296,127 @@ def main() -> int:
     info4 = verify_bundle(tar4, base_records + 3, "快照4")
     rec_ids_4 = {r["rec_id"] for r in info4["records"]}
     check({a_id, b_id, c_id} <= rec_ids_4, "快照4 含 A/B/C")
+
+    # ---------- 场景 5：反序补索引（A 先写音频、B 后写，却先补 B 再补 A） ----------
+    print("-- 场景5：A/B 先写音频，按 B、A 反序补索引；包内索引与清单须同批且可定位")
+    d_id, e_id = rid("D"), rid("E")
+    st, _ = call("POST", "/api/recordings/begin", {"rec_id": d_id})
+    must_ok(st, "D begin（先写音频）")
+    st, _ = call("POST", "/api/recordings/begin", {"rec_id": e_id})
+    must_ok(st, "E begin（后写音频，位于 D 之后）")
+    st, _ = call("POST", "/api/recordings/finish", {"rec_id": e_id})
+    must_ok(st, "E finish（先补索引）")
+    st, _ = call("POST", "/api/recordings/finish", {"rec_id": d_id})
+    must_ok(st, "D finish（后补索引）")
+    _, snap5 = call("POST", "/api/snapshots")
+    job5 = wait_job(snap5["id"], "done")
+    check(job5["recovery_point"]["index_records"] == base_records + 5,
+          "快照5 恢复点含 D/E（反序补索引不丢记录）")
+    with urllib.request.urlopen(BASE + "/download", timeout=15) as r:
+        tar5 = r.read()
+    info5 = verify_bundle(tar5, base_records + 5, "快照5")
+    # 包内 index.vol 与 manifest.records 必须是同一批（rec_id+offset+length）
+    manifest_recs = [
+        (r["rec_id"], r["offset"], r["length"]) for r in info5["manifest"]["records"]
+    ]
+    index_recs = [
+        (r["rec_id"], r["offset"], r["length"]) for r in info5["records"]
+    ]
+    check(manifest_recs == index_recs,
+          "快照5 manifest 索引与包内 index.vol 逐条一致")
+    d_rec = next(r for r in info5["records"] if r["rec_id"] == d_id)
+    e_rec = next(r for r in info5["records"] if r["rec_id"] == e_id)
+    check(d_rec["offset"] < e_rec["offset"],
+          "快照5 D 的音频偏移在 E 之前（写入顺序保持）")
+    check(e_rec["offset"] + e_rec["length"] == len(
+              tarfile.open(fileobj=io.BytesIO(tar5), mode="r:gz")
+              .extractfile("audio.vol").read()),
+          "快照5 音频截断点覆盖先补索引的 E（不再按最后一条索引结尾截断）")
+
+    # ---------- 场景 6：等待期间新录音抢先补索引，不得混入本快照 ----------
+    print("-- 场景6：快照等 F 补索引时，新录音 G 先写完；G 只进后续快照")
+    f_id, g_id = rid("F"), rid("G")
+    st, _ = call("POST", "/api/recordings/begin", {"rec_id": f_id})
+    must_ok(st, "F begin（快照受理前已开写）")
+    _, snap6 = call("POST", "/api/snapshots")
+    # 确认快照已受理并抓住 F
+    waited_for_f = False
+    for _ in range(100):
+        _, j = call("GET", f"/api/snapshots/{snap6['id']}")
+        if f_id in j.get("waited_for", []):
+            waited_for_f = True
+            if j["status"] == "waiting":
+                break
+        if j["status"] in ("copying", "paused", "packaging", "done", "failed"):
+            break
+        time.sleep(0.02)
+    check(waited_for_f, "快照6 受理时抓住已开写的 F")
+    # 等待期间：G 完整写完（音频+索引），索引先于 F 落盘
+    st, _ = call("POST", "/api/recordings/begin", {"rec_id": g_id})
+    must_ok(st, "G begin（等待期间）")
+    st, _ = call("POST", "/api/recordings/finish", {"rec_id": g_id})
+    must_ok(st, "G finish（抢先于 F 补索引）")
+    st, _ = call("POST", "/api/recordings/finish", {"rec_id": f_id})
+    must_ok(st, "F finish")
+    job6 = wait_job(snap6["id"], "done")
+    check(job6["recovery_point"]["index_records"] == base_records + 6,
+          "快照6 恢复点只含受理前的 6 条，不含 G")
+    with urllib.request.urlopen(BASE + "/download", timeout=15) as r:
+        tar6 = r.read()
+    info6 = verify_bundle(tar6, base_records + 6, "快照6")
+    ids6 = {r["rec_id"] for r in info6["records"]}
+    check(f_id in ids6 and g_id not in ids6,
+          "快照6 含 F 不含 G（等待期间新写完的录音不混入）")
+    # 后续快照应包含 G
+    _, snap7 = call("POST", "/api/snapshots")
+    job7 = wait_job(snap7["id"], "done")
+    check(job7["recovery_point"]["index_records"] == base_records + 7,
+          "快照7 纳入 G")
+    with urllib.request.urlopen(BASE + "/download", timeout=15) as r:
+        tar7 = r.read()
+    info7 = verify_bundle(tar7, base_records + 7, "快照7")
+    check(g_id in {r["rec_id"] for r in info7["records"]}, "快照7 含 G")
+
+    # ---------- 场景 7：排队 + 受理边界在复制开始前已冻结 ----------
+    print("-- 场景7：两个快照排队时新录音先写完；受理前已写音频的 H 两份都含，"
+          "受理后才开写的 I 只进后续快照")
+    h_id, i_id = rid("H"), rid("I")
+    st, _ = call("POST", "/api/recordings/begin", {"rec_id": h_id})
+    must_ok(st, "H begin（两个快照受理前，音频已写）")
+    _, snap8 = call("POST", "/api/snapshots")
+    _, snap9 = call("POST", "/api/snapshots")
+    # 排队期间：H 补索引；I 新开写并完整写完
+    st, _ = call("POST", "/api/recordings/finish", {"rec_id": h_id})
+    must_ok(st, "H finish（排队期间）")
+    st, _ = call("POST", "/api/recordings/begin", {"rec_id": i_id})
+    must_ok(st, "I begin（两快照受理后才开写）")
+    st, _ = call("POST", "/api/recordings/finish", {"rec_id": i_id})
+    must_ok(st, "I finish（排队期间，先于前一个快照复制）")
+    job8 = wait_job(snap8["id"], "done")
+    job9 = wait_job(snap9["id"], "done")
+    # 受理时 H 的音频已写入：两个快照都应等 H 补索引并纳入 H
+    check(job8["recovery_point"]["index_records"] == base_records + 8,
+          "排队快照8 含受理前已写音频的 H")
+    check(job9["recovery_point"]["index_records"] == base_records + 8,
+          "排队快照9 同样含受理时已写音频的 H")
+    check(h_id in job8["waited_for"] and h_id in job9["waited_for"],
+          "两个快照都恰当地等待 H 补索引")
+    for tag, job in (("快照8", job8), ("快照9", job9)):
+        info = verify_job_bundle(job, base_records + 8, tag)
+        ids = {r["rec_id"] for r in info["records"]}
+        check(h_id in ids and i_id not in ids,
+              f"{tag} 含 H 不含 I（I 在受理后才开写，只进后续快照）")
+
+    # 后续快照才纳入 I
+    _, snap10 = call("POST", "/api/snapshots")
+    job10 = wait_job(snap10["id"], "done")
+    check(job10["recovery_point"]["index_records"] == base_records + 9,
+          "后续快照10 纳入 I")
+    with urllib.request.urlopen(BASE + "/download", timeout=15) as r:
+        tar10 = r.read()
+    info10 = verify_bundle(tar10, base_records + 9, "快照10")
+    ids10 = {r["rec_id"] for r in info10["records"]}
+    check(h_id in ids10 and i_id in ids10, "快照10 含 H 和 I")
 
     print(f"\n== 结果：{PASS} 通过，{FAIL} 失败 ==")
     return 1 if FAIL else 0

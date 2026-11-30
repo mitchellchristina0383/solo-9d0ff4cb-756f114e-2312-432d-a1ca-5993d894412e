@@ -22,6 +22,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
+from typing import Optional
 
 INDEX_MAGIC = b"IDX1"
 INDEX_RECORD_SIZE = 64
@@ -70,11 +71,11 @@ class VolumeStorage:
     """管理 audio.vol / index.vol 两个分卷文件。
 
     写录音分两步，中间可暂停：
-      1. begin_write() 锁定一个音频偏移，调用方随后 append_audio() 写音频
+      1. begin_write() 把音频追加到 audio.vol
       2. finish_write() 把定位记录追加到 index.vol
 
-    音频已写完、索引尚未写入的记录保存在内存 pending 集合中；
-    快照必须等这些记录补齐索引后，才能定下共同恢复点。
+    音频已写完、索引尚未写入的记录保存在内存 pending 表中；快照必须等
+    受理时已开写的这批录音补齐索引后，才能冻结入包计划。
     """
 
     def __init__(self, data_dir: str):
@@ -123,8 +124,18 @@ class VolumeStorage:
                 return f.read(length)
 
     def pending_ids(self) -> list[str]:
+        """待补索引的 rec_id（按音频写入顺序）。"""
         with self._lock:
             return sorted(self._pending.keys())
+
+    def pending_tokens(self) -> list[tuple[str, int]]:
+        """待补索引录音的唯一 token：(rec_id, audio_offset)。
+
+        每个 rec_id 在 pending 中只有一条；offset 是它在 audio.vol 中的唯一
+        身份，用于快照冻结时精确匹配，避免后续同批新写入复用 rec_id 时误配。
+        """
+        with self._lock:
+            return sorted((rid, rec.offset) for rid, rec in self._pending.items())
 
     # ---------- 两阶段写入（音频 -> 暂停 -> 索引） ----------
 
@@ -155,7 +166,7 @@ class VolumeStorage:
             return rec
 
     def finish_write(self, rec_id: str) -> IndexRecord:
-        """第二阶段：把定位记录追加到 index.vol，离开 pending。"""
+        """第二阶段：把定位记录追加进 index.vol，离开 pending。"""
         with self._lock:
             rec = self._pending.pop(rec_id, None)
             if rec is None:
@@ -166,16 +177,22 @@ class VolumeStorage:
                 os.fsync(f.fileno())
             return rec
 
-    def wait_pending(self, token_ids: set[str], timeout: float = 30.0) -> list[str]:
-        """等待指定的（快照开始时已开写的）录音全部补齐索引。
+    def wait_pending(
+        self, tokens: set[tuple[str, int]], timeout: float = 30.0
+    ) -> list[str]:
+        """等待指定 token 的录音全部补齐索引。
 
-        期间新产生的 pending 不影响本次等待，其内容只进后续快照。
-        返回超时后仍未完成的 rec_id 列表（正常情况下为空）。
+        token = (rec_id, audio_offset)，只等快照受理时已开写的那批；
+        期间新开写的录音（即使复用同一 rec_id）不影响本次等待，只进后续快照。
+        返回超时后仍未完成的 "rec_id@offset" 列表（正常情况下为空）。
         """
         deadline = time.time() + timeout
         while True:
             with self._lock:
-                stuck = [rid for rid in token_ids if rid in self._pending]
+                live = {(rid, rec.offset) for rid, rec in self._pending.items()}
+                stuck = sorted(
+                    f"{rid}@{off}" for rid, off in tokens if (rid, off) in live
+                )
             if not stuck or time.time() >= deadline:
                 return stuck
             time.sleep(0.05)
@@ -183,20 +200,20 @@ class VolumeStorage:
     # ---------- 共同恢复点 ----------
 
     def recovery_point(self) -> dict:
-        """计算当前共同恢复点。
+        """计算当前共同恢复点（用于状态展示）。
 
-        以 index.vol 中完整索引记录数 n 为准；audio.vol 的截断位置由最后一条
-        索引记录的 offset+length 推出。这样恢复点内每条索引都能在同包音频中
-        定位到对应字节，音频尾部尚未建索引的块不属于任何恢复点。
+        - index 截断点 = 完整索引记录边界。
+        - audio 截断点 = 全部索引覆盖到的最大 offset+length，**而不是最后一条
+          索引的结尾**。录音可能先写 A 后写 B，却先补 B 的索引再补 A 的索引：
+          B 在 audio.vol 中位于 A 之后，若按“最后一条索引结尾”截断，B 的索引
+          会指向包外。取覆盖到的最大结尾才能保证每条入包索引都能在包内定位。
         """
         with self._lock:
             records = self.read_records()
             index_cut = len(records) * INDEX_RECORD_SIZE
-            if records:
-                last = records[-1]
-                audio_cut = last.offset + last.length
-            else:
-                audio_cut = 0
+            audio_cut = max(
+                (r.offset + r.length for r in records), default=0
+            )
             return {
                 "index_records": len(records),
                 "index_cut_bytes": index_cut,
@@ -205,3 +222,95 @@ class VolumeStorage:
                 "index_total_bytes": self.index_size(),
                 "pending": self.pending_ids(),
             }
+
+    # ---------- 快照冻结：受理边界 ----------
+
+    def snapshot_boundary(self) -> "SnapshotBoundary":
+        """快照创建请求被受理时调用一次，原子抓取写入边界。
+
+        - index_records: 此刻 index.vol 中完整记录（受理前已补索引的录音）
+        - pending_tokens: 此刻已写音频、未补索引的录音 token（rec_id, offset）
+        - audio_cut: 这批录音在 audio.vol 中覆盖到的最大结尾
+        边界一旦抓下即冻结，随后写入的录音（哪怕在等待期间先写完）都不属于
+        本快照，只进后续快照。
+        """
+        with self._lock:
+            records = self.read_records()
+            pending = list(self._pending.values())
+            tokens = frozenset((rec.rec_id, rec.offset) for rec in pending)
+            audio_cut = max(
+                [r.offset + r.length for r in records]
+                + [rec.offset + rec.length for rec in pending],
+                default=0,
+            )
+            return SnapshotBoundary(
+                index_records=len(records),
+                pending_tokens=tokens,
+                audio_cut_bytes=audio_cut,
+            )
+
+    def plan_after_wait(
+        self, boundary: "SnapshotBoundary", wait_timeout: float = 30.0
+    ) -> tuple[Optional["SnapshotPlan"], list[str]]:
+        """等受理时的 pending 录音补齐索引，再冻结入包计划。
+
+        只等 boundary.pending_tokens 这批（新录音不阻塞本快照）。
+        收齐后重新读 index.vol：入包索引 = 受理前的记录 + 受理时 pending、
+        现已落盘的记录（按 audio_offset 精确匹配）；按 index.vol 真实顺序
+        排列，音频截断点取这批索引覆盖到的最大 offset+length。
+
+        返回 (plan, stuck)；stuck 非空表示超时且 plan 为 None。
+        """
+        stuck = self.wait_pending(boundary.pending_tokens, timeout=wait_timeout)
+        if stuck:
+            return None, stuck
+
+        with self._lock:
+            all_records = self.read_records()
+            boundary_records = all_records[: boundary.index_records]
+            late = all_records[boundary.index_records :]
+            planned = list(boundary_records)
+            planned.extend(
+                rec
+                for rec in late
+                if (rec.rec_id, rec.offset) in boundary.pending_tokens
+            )
+            audio_cut = max(
+                [boundary.audio_cut_bytes]
+                + [r.offset + r.length for r in planned]
+            )
+            plan = SnapshotPlan(
+                waited_for=sorted({rid for rid, _ in boundary.pending_tokens}),
+                index_records=len(planned),
+                index_cut_bytes=len(planned) * INDEX_RECORD_SIZE,
+                audio_cut_bytes=audio_cut,
+                audio_total_bytes=self.audio_size(),
+                records=planned,
+            )
+            return plan, []
+
+
+@dataclass(frozen=True)
+class SnapshotBoundary:
+    """快照受理瞬间冻结的写入边界。"""
+
+    index_records: int
+    pending_tokens: frozenset[tuple[str, int]]
+    audio_cut_bytes: int
+
+
+@dataclass
+class SnapshotPlan:
+    """一份快照冻结后的入包计划（由 storage.plan_after_wait 生成）。
+
+    records      入包索引记录（顺序与 index.vol 一致）
+    audio_cut    入包 audio.vol 截断字节数
+    index_cut    入包 index.vol 截断字节数（= len(records) * 64）
+    """
+
+    waited_for: list[str]
+    index_records: int
+    index_cut_bytes: int
+    audio_cut_bytes: int
+    audio_total_bytes: int
+    records: list[IndexRecord]
