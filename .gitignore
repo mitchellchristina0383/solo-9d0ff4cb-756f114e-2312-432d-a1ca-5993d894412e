@@ -1,0 +1,6 @@
+local-data/
+__pycache__/
+*.pyc
+*.tar.gz
+.idea/
+.vscode/

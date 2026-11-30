@@ -1,0 +1,19 @@
+services:
+  duty-recorder:
+    build: .
+    image: duty-recorder:latest
+    container_name: duty-recorder
+    ports:
+      - "8000:8000"
+    volumes:
+      - recorder-data:/data
+    environment:
+      DATA_DIR: /data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/state', timeout=3).status==200 else 1)"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  recorder-data:

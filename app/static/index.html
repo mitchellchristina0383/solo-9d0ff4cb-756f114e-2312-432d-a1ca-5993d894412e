@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>值班录音 · 分卷快照控制台</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0;
+          --muted:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --info:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex;
+           align-items:baseline; gap:16px; flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; }
+  main { padding:20px 24px; display:grid; gap:16px;
+         grid-template-columns:repeat(auto-fit,minmax(360px,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { font-size:15px; margin:0 0 12px; color:var(--info); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line);
+          vertical-align:top; word-break:break-all; }
+  th { color:var(--muted); font-weight:600; }
+  button { background:#2563eb; color:#fff; border:0; border-radius:6px; padding:8px 14px;
+           cursor:pointer; font-size:13px; margin:4px 6px 4px 0; }
+  button:hover { background:#1d4ed8; }
+  button.ghost { background:#475569; }
+  button.danger { background:#b91c1c; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  input { background:#0f172a; border:1px solid var(--line); color:var(--txt);
+          border-radius:6px; padding:8px; width:140px; }
+  label { color:var(--muted); margin-right:10px; }
+  .pill { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px; }
+  .s-done { background:rgba(34,197,94,.15); color:var(--ok); }
+  .s-failed { background:rgba(239,68,68,.15); color:var(--err); }
+  .s-copying,.s-packaging,.s-waiting { background:rgba(56,189,248,.15); color:var(--info); }
+  .s-paused { background:rgba(245,158,11,.15); color:var(--warn); }
+  .muted { color:var(--muted); }
+  .bar { height:8px; background:#0f172a; border-radius:4px; overflow:hidden; margin-top:4px; }
+  .bar > i { display:block; height:100%; background:var(--info); transition:width .2s; }
+  .row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px; }
+  a.dl { color:var(--ok); }
+  pre { white-space:pre-wrap; word-break:break-all; margin:0; font-size:12px;
+        color:var(--muted); max-height:220px; overflow:auto; }
+  .toast { position:fixed; right:20px; bottom:20px; background:#334155; padding:10px 16px;
+           border-radius:8px; opacity:0; transition:opacity .3s; pointer-events:none; max-width:60%; }
+  .toast.show { opacity:1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>值班录音 · 分卷快照控制台</h1>
+  <span class="muted">音频块 → audio.vol ｜ 定位索引 → index.vol ｜ 快照等待两卷齐备后定共同恢复点</span>
+  <span style="flex:1"></span>
+  <label><input type="checkbox" id="auto" checked> 自动刷新(2s)</label>
+</header>
+<main>
+  <section class="card">
+    <h2>分卷状态 / 共同恢复点</h2>
+    <div id="volumes"><pre>加载中…</pre></div>
+  </section>
+
+  <section class="card">
+    <h2>写入样例录音（音频与索引可分两步、中间暂停）</h2>
+    <div class="row">
+      <input id="recId" placeholder="rec_id（可空自动生成）">
+      <button onclick="beginWrite()">① 写音频块（暂停，不写索引）</button>
+      <button class="ghost" onclick="finishWrite()">② 补写定位索引</button>
+    </div>
+    <p class="muted">当前待补索引（pending）：</p>
+    <div id="pending"><pre>-</pre></div>
+  </section>
+
+  <section class="card">
+    <h2>快照 / 复制</h2>
+    <div class="row">
+      <button onclick="createSnap(false)">拍快照（等待已开写录音完成两卷）</button>
+      <button class="danger" onclick="createSnap(true)">拍快照并模拟第二卷复制失败</button>
+    </div>
+    <p class="muted" id="current">当前下载包：加载中…</p>
+    <p><a class="dl" href="/download" target="_blank">⬇ 下载当前完整快照 tar.gz</a></p>
+  </section>
+
+  <section class="card" style="grid-column:1/-1">
+    <h2>快照作业（可暂停 / 恢复；暂停期间新录音照常写完，只进后续快照）</h2>
+    <table>
+      <thead><tr><th>作业</th><th>状态</th><th>第1卷 audio</th><th>第2卷 index</th>
+        <th>恢复点 / 说明</th><th>操作</th></tr></thead>
+      <tbody id="jobs"><tr><td colspan="6" class="muted">暂无作业</td></tr></tbody>
+    </table>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let lastState = null;
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  setTimeout(() => t.classList.remove("show"), 2600);
+}
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{"Content-Type":"application/json"}, ...opts});
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(data.error || r.statusText);
+  return data;
+}
+const fmt = (n) => n.toLocaleString();
+function pct(c,t){ return t ? Math.round(c*100/t) : 100; }
+function bar(c,t){ return `<div class="bar"><i style="width:${pct(c,t)}%"></i></div>
+  <span class="muted">${fmt(c)} / ${fmt(t)} 字节 (${pct(c,t)}%)</span>`; }
+
+async function beginWrite() {
+  try {
+    const rec_id = $("recId").value.trim();
+    const d = await api("/api/recordings/begin", {method:"POST", body:JSON.stringify({rec_id})});
+    toast(`音频已写入，rec_id=${d.record.rec_id}，索引待补`);
+    $("recId").value = d.record.rec_id;
+    refresh();
+  } catch(e) { toast("失败: " + e.message); }
+}
+async function finishWrite() {
+  try {
+    const rec_id = $("recId").value.trim();
+    if (!rec_id) throw new Error("请先填写或生成 rec_id");
+    const d = await api("/api/recordings/finish", {method:"POST", body:JSON.stringify({rec_id})});
+    toast(`索引已补写，当前共 ${d.index_count} 条记录`);
+    refresh();
+  } catch(e) { toast("失败: " + e.message); }
+}
+async function createSnap(fail) {
+  try {
+    const d = await api("/api/snapshots" + (fail ? "?fail_second_volume=1" : ""),
+                        {method:"POST"});
+    toast("快照作业已创建: " + d.id + (fail ? "（第二卷将失败）" : ""));
+    refresh();
+  } catch(e) { toast("失败: " + e.message); }
+}
+async function setPause(id, paused) {
+  try { await api(`/api/snapshots/${id}/${paused ? "pause" : "resume"}`, {method:"POST"});
+        toast(paused ? "已暂停复制" : "已恢复复制"); refresh();
+  } catch(e) { toast("失败: " + e.message); }
+}
+
+function render(s) {
+  const v = s.volumes, rp = s.recovery_point;
+  $("volumes").innerHTML = `<pre>audio.vol : ${fmt(v.audio_size)} 字节  (${v.audio_path})
+index.vol : ${fmt(v.index_size)} 字节 = ${v.index_count} 条 × ${v.index_record_size} 字节
+恢复点    : index 前 ${rp.index_records} 条 / audio 前 ${fmt(rp.audio_cut_bytes)} 字节
+音频尾部未建索引: ${fmt(rp.audio_total_bytes - rp.audio_cut_bytes)} 字节（只进后续快照）</pre>`;
+
+  $("pending").innerHTML = s.pending.length
+    ? "<pre>" + s.pending.join("\n") + "</pre>" : "<pre>-</pre>";
+
+  const c = s.current;
+  $("current").innerHTML = c
+    ? `当前下载包：<b>${c.job_id}</b>，${fmt(c.size)} 字节，含 ${c.manifest.recovery_point.index_records} 条索引`
+    : "当前下载包：<b>尚无</b>（首次快照成功后出现）";
+
+  const rows = s.jobs.map(j => {
+    const active = !["done","failed"].includes(j.status);
+    const btns = active
+      ? (j.paused
+          ? `<button onclick="setPause('${j.id}',false)">恢复</button>`
+          : `<button class="ghost" onclick="setPause('${j.id}',true)">暂停</button>`)
+      : '<span class="muted">-</span>';
+    const rpTxt = j.recovery_point
+      ? `索引 ${j.recovery_point.index_records} 条 / 音频 ${fmt(j.recovery_point.audio_cut_bytes)}B`
+      : '-';
+    return `<tr>
+      <td>${j.id}${j.fail_second_volume?'<br><span class="muted">注入第二卷失败</span>':''}
+          ${j.waited_for.length?`<br><span class="muted">等待: ${j.waited_for.join(", ")}</span>`:""}</td>
+      <td><span class="pill s-${j.status}">${j.status}</span><br>
+          <span class="muted">${j.message || ""}</span>${j.error?`<br><span style="color:var(--err)">${j.error}</span>`:""}</td>
+      <td>${bar(j.audio_copied,j.audio_total)}</td>
+      <td>${bar(j.index_copied,j.index_total)}</td>
+      <td>${rpTxt}</td>
+      <td>${btns}</td></tr>`;
+  }).join("");
+  $("jobs").innerHTML = rows || '<tr><td colspan="6" class="muted">暂无作业</td></tr>';
+}
+
+async function refresh() {
+  try { lastState = await api("/api/state"); render(lastState); }
+  catch(e) { /* 网络抖动时保留旧画面 */ }
+}
+refresh();
+setInterval(() => { if ($("auto").checked) refresh(); }, 2000);
+</script>
+</body>
+</html>
